@@ -19,6 +19,7 @@ pub mod remote;
 pub mod runtime;
 pub mod setup;
 pub mod store;
+pub mod tailscale;
 pub mod templates;
 pub mod traefik;
 

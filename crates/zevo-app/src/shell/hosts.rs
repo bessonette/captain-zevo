@@ -58,6 +58,36 @@ impl Shell {
             });
         }
         self.go(Page::Hosts, cx);
+        // Asked each time the page opens: machines come and go, and asking
+        // the Tailscale tool is quick but not free.
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let peers = cx.background_spawn(async move { backend.tailnet() }).await;
+            _ = this.update(cx, |this, cx| {
+                this.tailnet = peers;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Fills the form with a machine from the tailnet, ready to be added.
+    fn fill_from_tailnet(
+        &mut self,
+        peer: &zevo_core::tailscale::Peer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(form) = &mut self.host_form else {
+            return;
+        };
+        form.ssh
+            .update(cx, |i, cx| i.set_value(peer.address.clone(), window, cx));
+        form.name
+            .update(cx, |i, cx| i.set_value(peer.name.clone(), window, cx));
+        form.error = None;
+        form.ssh.update(cx, |i, cx| i.focus(window, cx));
+        cx.notify();
     }
 
     /// Fills the form with a host's details so they can be changed.
@@ -297,6 +327,17 @@ impl Shell {
                     )
             }));
 
+        // Tailnet machines that are not hosts already.
+        let (tailnet, tailnet_error): (Vec<_>, _) = match &self.tailnet {
+            Ok(peers) => (
+                peers
+                    .iter()
+                    .filter(|peer| !snapshot.hosts.iter().any(|h| peer.is(&h.host)))
+                    .collect(),
+                None,
+            ),
+            Err(e) => (Vec::new(), Some(e.clone())),
+        };
         let form = self.host_form.as_ref().map(|form| {
             let labelled = |label: &'static str, input: &Entity<InputState>, width: f32| {
                 v_flex()
@@ -322,6 +363,37 @@ impl Shell {
                     "A machine you can reach with SSH keys (Zevo cannot type a password). It needs Docker; \
                      Zevo starts one small container there, zevo-edge, to route to its projects. The address can be a name; Zevo follows it if the machine's IP changes.",
                 ))
+                .when(editing.is_none() && !tailnet.is_empty(), |col| {
+                    col.child(
+                        v_flex()
+                            .gap_1p5()
+                            .child(div().text_sm().text_color(cx.theme().muted_foreground).child(
+                                "On your tailnet. Choose one to fill in the form; put a user name \
+                                 before it (user@…) if yours differs there.",
+                            ))
+                            .child(h_flex().gap_2().flex_wrap().children(
+                                tailnet.iter().enumerate().map(|(ix, peer)| {
+                                    let peer = (*peer).clone();
+                                    Button::new(("tailnet-peer", ix))
+                                        .small()
+                                        .outline()
+                                        .label(peer.name.clone())
+                                        .tooltip(format!("{} ({})", peer.address, peer.os))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.fill_from_tailnet(&peer, window, cx)
+                                        }))
+                                }),
+                            )),
+                    )
+                })
+                .when_some(tailnet_error.filter(|_| editing.is_none()), |col, e| {
+                    col.child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("Could not list the machines on your tailnet: {e}")),
+                    )
+                })
                 .child(
                     h_flex()
                         .gap_3()

@@ -183,6 +183,14 @@ zevo add --host buildbox /srv/dev/billing
 - A host's address can be a name, such as a Tailscale name or `box.local`.
   Zevo looks up its current IP on every reconcile, so routes follow the
   machine when its IP changes.
+- If Tailscale is installed and connected, the app's Hosts screen lists the
+  computers on your tailnet that are online; choosing one fills in the form.
+- A remote folder can be added before its container exists. In the app, pick
+  the machine on the Add project page: Zevo lists the folders there that
+  have a devcontainer.json (in the host's projects folder, or the home
+  folder), two levels deep. Zevo does not build on a remote itself; "Open in
+  VS Code" on the new project opens a local window that connects over SSH
+  and builds the container there.
 - The remote needs only Docker. Zevo talks to it by forwarding its Docker
   socket over SSH, and starts one container there, `zevo-edge`: a small
   Traefik listening on port 8480 that routes to that machine's project
@@ -498,7 +506,7 @@ Thank you to the people who push us to go above and beyond.
   </a>
 </p>
 
-The [Fall 2026 Doctor of Business Administration cohort](https://www.mccoy.txst.edu/graduate/dba/dba-cohorts/fall-2026.html)
+The [Doctor of Business Administration cohorts](https://www.mccoy.txst.edu/graduate/dba.html)
 at the McCoy College of Business, Texas State University.
 
 ## License
