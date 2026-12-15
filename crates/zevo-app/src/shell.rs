@@ -79,6 +79,9 @@ pub struct Shell {
     add: Option<add::AddForm>,
     setup: setup::SetupState,
     host_form: Option<hosts::HostForm>,
+    /// Machines on the tailnet, offered on the Hosts page, or why Tailscale
+    /// could not list them.
+    tailnet: Result<Vec<zevo_core::tailscale::Peer>, String>,
     /// Projects whose full address list is shown in the project list.
     expanded: std::collections::BTreeSet<String>,
     /// Project slug to the action running on it ("Starting", ...).
@@ -119,6 +122,7 @@ impl Shell {
             add: None,
             setup: setup::SetupState::default(),
             host_form: None,
+            tailnet: Ok(Vec::new()),
             expanded: Default::default(),
             busy: Default::default(),
             action_error: None,
@@ -1201,6 +1205,23 @@ impl Shell {
                             ),
                         ))
                     }
+                    // Zevo cannot build on another machine, but an editor
+                    // that attaches to devcontainers can: it connects over
+                    // SSH and builds the container there.
+                    ContainerState::Missing if p.host != LOCAL_HOST_ID => Some(Alert::warning(
+                        "state",
+                        match snapshot.editor() {
+                            Some(editor) => format!(
+                                "No container exists for this folder yet. \"Open in {}\" connects to {} over SSH and builds it there.",
+                                editor.name,
+                                host_label(snapshot, &p.host)
+                            ),
+                            None => format!(
+                                "No container exists for this folder yet. Open it in an editor that builds devcontainers over SSH, or run `devcontainer up` on {}.",
+                                host_label(snapshot, &p.host)
+                            ),
+                        },
+                    )),
                     ContainerState::Missing => Some(Alert::error(
                         "state",
                         "No container exists for this folder. Open the project in your editor to build it.",

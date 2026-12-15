@@ -647,6 +647,45 @@ pub fn read_file(host: &Host, path: &str) -> Result<Option<String>> {
     }
 }
 
+/// Lists the folders that hold a devcontainer configuration, one or two
+/// levels below the folder the script has moved into.
+const FIND_PROJECTS: &str = r#"
+for d in */ */*/; do
+    d=${d%/}
+    if [ -f "$d/.devcontainer/devcontainer.json" ] || [ -f "$d/.devcontainer.json" ]; then
+        echo "$PWD/$d"
+    fi
+done
+true
+"#;
+
+/// Folders on the host that have a devcontainer configuration, whether or
+/// not a container was ever built for them. Looks in the host's projects
+/// folder, or the account's home folder if none is set, two levels deep
+/// (`project` and `group/project`).
+pub fn find_projects(host: &Host) -> Result<Vec<String>> {
+    let dir = match &host.projects_dir {
+        Some(dir) => {
+            check_path(dir)?;
+            shell_quote(dir)
+        }
+        None => "\"$HOME\"".to_string(),
+    };
+    let output = run_script(host, &format!("cd -- {dir} || exit 0\n{FIND_PROJECTS}"))?;
+    if !output.status.success() {
+        return Err(ssh_error(host, &String::from_utf8_lossy(&output.stderr)));
+    }
+    let mut found: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with('/'))
+        .map(str::to_string)
+        .collect();
+    found.sort();
+    found.dedup();
+    Ok(found)
+}
+
 fn check_path(path: &str) -> Result<()> {
     if path.contains(['\0', '\n']) {
         return Err(Error::Other(
@@ -707,6 +746,44 @@ mod tests {
         for line in String::from_utf8_lossy(&output.stdout).lines() {
             assert!(line.starts_with('/'), "{line}");
         }
+    }
+
+    // Unix only: the script runs on the remote, and on Windows the local sh
+    // (Git's) reports /c/... paths that cannot be compared with these.
+    #[cfg(unix)]
+    #[test]
+    fn the_project_search_finds_devcontainer_folders_two_levels_deep() {
+        // Runs locally: the same script, in a folder made for it.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        for config in [
+            "shop/.devcontainer/devcontainer.json",
+            "work/billing/.devcontainer.json",
+            "work/too/deep/.devcontainer.json",
+        ] {
+            let file = root.join(config);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "{}").unwrap();
+        }
+        std::fs::create_dir_all(root.join("notes")).unwrap();
+        let run = |dir: &std::path::Path| {
+            let output = Command::new("sh")
+                .arg("-c")
+                .arg(FIND_PROJECTS)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        };
+        let found = run(&root);
+        let mut found: Vec<&str> = found.lines().collect();
+        found.sort();
+        let expected = [root.join("shop"), root.join("work/billing")];
+        let expected: Vec<_> = expected.iter().map(|p| p.to_string_lossy()).collect();
+        assert_eq!(found, expected);
+        // An empty folder is not an error and finds nothing.
+        assert_eq!(run(&root.join("notes")), "");
     }
 
     /// The command-mode proxy against the real Docker CLI on this machine,

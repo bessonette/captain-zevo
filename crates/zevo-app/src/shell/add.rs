@@ -31,6 +31,10 @@ pub(super) struct AddForm {
     rows: Vec<RouteRow>,
     error: Option<String>,
     busy: bool,
+    /// Devcontainer folders found on the chosen remote host.
+    found: Vec<String>,
+    /// Whether that search is still running.
+    finding: bool,
     /// "Start a new project": its name, where to create it, and the starter.
     new_name: Entity<InputState>,
     new_parent: Entity<InputState>,
@@ -156,6 +160,8 @@ impl Shell {
             rows: Vec::new(),
             error: None,
             busy: false,
+            found: Vec::new(),
+            finding: false,
             new_name: text_input("My app", "", window, cx),
             new_parent: text_input("/path/to/projects", &default_parent, window, cx),
             new_template: templates.first().map(|t| t.id.clone()).unwrap_or_default(),
@@ -168,6 +174,59 @@ impl Shell {
             _folder_enter,
         });
         self.go(Page::Add, cx);
+    }
+
+    /// Switches the form to a host and, for a remote one, looks for
+    /// devcontainer folders there. Those need no container to exist, so a
+    /// project can be added before it was ever built.
+    fn choose_host(&mut self, host: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = &mut self.add else { return };
+        if form.host == host {
+            return;
+        }
+        let remote = host != zevo_core::model::LOCAL_HOST_ID;
+        form.host = host.clone();
+        form.draft = None;
+        form.rows.clear();
+        form.error = None;
+        form.found.clear();
+        form.finding = remote;
+        form.folder
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        cx.notify();
+        if !remote {
+            return;
+        }
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let asked = host.clone();
+            let result = cx
+                .background_spawn(async move { backend.remote_folders(&asked) })
+                .await;
+            _ = this.update(cx, |this, cx| {
+                let Some(form) = &mut this.add else { return };
+                // The answer may arrive after another host was chosen.
+                if form.host != host {
+                    return;
+                }
+                form.finding = false;
+                match result {
+                    Ok(found) => form.found = found,
+                    Err(e) => form.error = Some(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Takes a folder found on the host and reads it.
+    fn choose_found(&mut self, folder: String, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(form) = &self.add {
+            form.folder
+                .update(cx, |input, cx| input.set_value(folder, window, cx));
+        }
+        self.inspect(window, cx);
     }
 
     fn browse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -375,6 +434,73 @@ impl Shell {
                     .child(if form.host == zevo_core::model::LOCAL_HOST_ID { "The project folder on this machine. Zevo reads its devcontainer settings and changes nothing in it." } else { "The full path of the project folder on that machine. Zevo reads its devcontainer settings over SSH." }),
             );
 
+        // Which machine the folder is on, once there is more than one.
+        let local = zevo_core::model::LOCAL_HOST_ID;
+        let machines = (!snapshot.hosts.is_empty()).then(|| {
+            let choices = std::iter::once((local.to_string(), "This machine".to_string())).chain(
+                snapshot
+                    .hosts
+                    .iter()
+                    .map(|h| (h.host.id.clone(), h.host.name.clone())),
+            );
+            v_flex().gap_2().child(caption("Machine", cx)).child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .children(choices.enumerate().map(|(ix, (id, name))| {
+                        Button::new(("add-host-choice", ix))
+                            .small()
+                            .label(name)
+                            .when(form.host == id, |b| b.primary())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.choose_host(id.clone(), window, cx)
+                            }))
+                    })),
+            )
+        });
+
+        // Devcontainer folders on the remote host, to pick instead of typing.
+        let on_remote = form.host != local && form.draft.is_none();
+        let found = on_remote.then(|| {
+            let place = snapshot
+                .hosts
+                .iter()
+                .find(|h| h.host.id == form.host)
+                .and_then(|h| h.host.projects_dir.clone())
+                .unwrap_or_else(|| "the home folder".to_string());
+            v_flex()
+                .gap_2()
+                .child(caption("Found there", cx))
+                .child(div().text_sm().text_color(cx.theme().muted_foreground).child(
+                    if form.finding {
+                        format!("Looking for devcontainer folders in {place}…")
+                    } else if form.found.is_empty() {
+                        format!(
+                            "No unregistered devcontainer folders in {place}. Type the folder's \
+                             full path above, or set the host's projects folder on the Hosts page."
+                        )
+                    } else {
+                        format!(
+                            "Folders in {place} with a devcontainer.json. They can be added \
+                             before their container has ever been built."
+                        )
+                    },
+                ))
+                .children(form.found.iter().enumerate().map(|(ix, folder)| {
+                    let chosen = folder.clone();
+                    h_flex().child(
+                        Button::new(("found-folder", ix))
+                            .small()
+                            .outline()
+                            .icon(IconName::Plus)
+                            .label(folder.clone())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.choose_found(chosen.clone(), window, cx)
+                            })),
+                    )
+                }))
+        });
+
         let starting_fresh = form.draft.is_none() && form.host == zevo_core::model::LOCAL_HOST_ID;
         let new_project = starting_fresh.then(|| {
             v_flex()
@@ -580,10 +706,12 @@ impl Shell {
                         .p_4()
                         .gap_5()
                         .max_w(px(760.))
+                        .children(machines)
                         .child(folder)
                         .when_some(form.error.clone(), |col, e| {
                             col.child(Alert::error("add-error", e))
                         })
+                        .children(found)
                         .children(new_project)
                         .children(details),
                 ),

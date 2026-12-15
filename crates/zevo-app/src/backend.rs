@@ -24,6 +24,7 @@ use zevo_core::remote;
 use zevo_core::runtime::{DockerRuntime, Runtime};
 use zevo_core::setup::{self, Candidate};
 use zevo_core::store::Store;
+use zevo_core::tailscale::Peer;
 use zevo_core::templates;
 use zevo_core::traefik::{self, RouterInfo};
 
@@ -134,6 +135,12 @@ pub trait Backend: Send + Sync + 'static {
     /// Unregisters a host and removes its edge Traefik. `Ok(Some(note))`
     /// when the host was removed but something was left behind there.
     fn remove_host(&self, id: &str) -> Result<Option<String>, String>;
+    /// Machines on the user's tailnet, to offer as hosts. Empty without
+    /// Tailscale; an error when Tailscale is installed but did not answer.
+    fn tailnet(&self) -> Result<Vec<Peer>, String>;
+    /// Folders on a remote host that have a devcontainer configuration and
+    /// are not registered, whether or not a container exists for them yet.
+    fn remote_folders(&self, host: &str) -> Result<Vec<String>, String>;
     fn add_project(&self, project: &Project) -> Result<(), String>;
     /// Saves changes to an existing project.
     fn save_project(&self, project: &Project) -> Result<(), String>;
@@ -438,6 +445,22 @@ impl Backend for SystemBackend {
         self.tokio
             .block_on(remote::forget_host(&self.store, id))
             .map_err(|e| e.to_string())
+    }
+
+    fn tailnet(&self) -> Result<Vec<Peer>, String> {
+        zevo_core::tailscale::peers()
+    }
+
+    fn remote_folders(&self, host: &str) -> Result<Vec<String>, String> {
+        let host = self.store.host(host).map_err(|e| e.to_string())?;
+        let mut folders = remote::find_projects(&host).map_err(|e| e.to_string())?;
+        let projects = self.store.projects().map_err(|e| e.to_string())?;
+        folders.retain(|folder| {
+            !projects
+                .iter()
+                .any(|p| p.host == host.id && p.path == Path::new(folder))
+        });
+        Ok(folders)
     }
 
     fn add_project(&self, project: &Project) -> Result<(), String> {
@@ -964,6 +987,37 @@ impl Backend for DemoBackend {
             }],
             tags: Vec::new(),
         })
+    }
+
+    fn tailnet(&self) -> Result<Vec<Peer>, String> {
+        Ok(["attic", "buildbox"]
+            .into_iter()
+            .map(|name| Peer {
+                name: name.to_string(),
+                address: format!("{name}.tail1234.ts.net"),
+                known_as: vec![name.to_string(), format!("{name}.tail1234.ts.net")],
+                os: "linux".to_string(),
+            })
+            .collect())
+    }
+
+    fn remote_folders(&self, host: &str) -> Result<Vec<String>, String> {
+        let hosts = self.hosts.lock().unwrap();
+        let host = hosts
+            .iter()
+            .find(|h| h.id == host)
+            .ok_or_else(|| format!("host '{host}' is not registered"))?;
+        let dir = host.projects_dir.as_deref().unwrap_or("/home/dev");
+        let projects = self.projects.lock().unwrap();
+        Ok(["reports", "work/invoices"]
+            .into_iter()
+            .map(|name| format!("{dir}/{name}"))
+            .filter(|folder| {
+                !projects
+                    .iter()
+                    .any(|(p, _, _)| p.host == host.id && p.path == Path::new(folder))
+            })
+            .collect())
     }
 
     fn add_project(&self, project: &Project) -> Result<(), String> {
